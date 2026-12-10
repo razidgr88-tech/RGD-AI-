@@ -358,7 +358,12 @@ async function createServer() {
       return;
     }
 
-    const apiKey = getEnvSecret(['GEMINI_API_KEY']);
+    const apiKey = getEnvSecret([
+      'GEMINI_API_KEY',
+      'GOOGLE_API_KEY',
+      'GOOGLE_GENAI_API_KEY',
+      'GEMINI_KEY',
+    ]);
     if (!apiKey) {
       res.status(503).json({
         error: 'AI service key (GEMINI_API_KEY) is not configured on the server.',

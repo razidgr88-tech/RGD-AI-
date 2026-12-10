@@ -246,7 +246,7 @@ test('Cloudflare Worker /api/generate calls Gemini 2.5 Flash endpoint and propag
           userRole: 'Founder / CEO',
         }),
       }),
-      makeEnv({ GEMINI_API_KEY: 'gm-secret-123' })
+      makeEnv({ GOOGLE_API_KEY: 'gm-secret-123' })
     );
 
     assert.equal(res.status, 200);

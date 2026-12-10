@@ -22,6 +22,9 @@ export interface WorkerEnv {
   ADMIN_PASS?: string;
   SESSION_SECRET?: string;
   GEMINI_API_KEY?: string;
+  GOOGLE_API_KEY?: string;
+  GOOGLE_GENAI_API_KEY?: string;
+  GEMINI_KEY?: string;
   USERS_KV?: WorkerKvNamespace;
   ASSETS?: WorkerAssetFetcher;
 }
@@ -637,10 +640,18 @@ async function handleGenerate(request: Request, env: WorkerEnv): Promise<Respons
     return jsonResponse({ error: 'Prompt brief cannot be empty.' }, 400);
   }
 
-  const apiKey = getEnvSecret(env, ['GEMINI_API_KEY']);
+  const apiKey = getEnvSecret(env, [
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'GOOGLE_GENAI_API_KEY',
+    'GEMINI_KEY',
+  ]);
   if (!apiKey) {
     return jsonResponse(
-      { error: 'AI service key (GEMINI_API_KEY) is not configured on the server.' },
+      {
+        error:
+          'AI service key (GEMINI_API_KEY) is not configured in Cloudflare Worker Runtime variables and secrets.',
+      },
       503
     );
   }
