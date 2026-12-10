@@ -1,0 +1,6 @@
+{
+  "name": "RGD AI — Enterprise Neural Workflow & Content Platform",
+  "description": "Ultra-modern full-stack AI SaaS platform for enterprise content generation, code architecture, API management, and multi-tenant administration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
