@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   INITIAL_DB_STATE,
+  PERSONA_ROLES,
+  PROFILE_STORAGE_KEY,
   STORAGE_KEY,
+  buildGenerationRecord,
   buildSandboxOutput,
   buildStudioOutput,
   canRunGeneration,
@@ -14,9 +17,26 @@ import {
   getPlanCredits,
   getPlanPrice,
 } from './rgdEngine';
+import { buildStudioGeminiRequest } from './geminiPrompt';
 
-test('storage key uses rgd_ai_db_v2', () => {
+test('storage key uses rgd_ai_db_v2 and profile storage key is set', () => {
   assert.equal(STORAGE_KEY, 'rgd_ai_db_v2');
+  assert.equal(PROFILE_STORAGE_KEY, 'rgd_user_profile_v1');
+});
+
+test('default profile omits hardcoded sample names and defines exact 7 persona roles', () => {
+  assert.equal(INITIAL_DB_STATE.userProfile.name, '');
+  assert.equal(INITIAL_DB_STATE.userProfile.company, '');
+  assert.equal(INITIAL_DB_STATE.userProfile.role, '');
+  assert.deepEqual([...PERSONA_ROLES], [
+    'Founder / CEO',
+    'Software Engineer',
+    'Product Manager',
+    'Content Creator / Marketer',
+    'Recruiter / Hiring Manager',
+    'Student / Researcher',
+    'Other',
+  ]);
 });
 
 test('pricing calculates monthly and 25% annual discount accurately', () => {
@@ -70,7 +90,7 @@ test('API key generator returns rgd_live_ prefixed secret', () => {
   assert.ok(key.length >= 25);
 });
 
-test('sandbox and studio outputs incorporate prompt and mode', () => {
+test('sandbox, studio, and Gemini prompt builder incorporate parameters cleanly', () => {
   const sql = buildSandboxOutput('SQL Query', 'enterprise churn cohorts');
   assert.ok(sql.includes('SELECT'));
   assert.ok(sql.includes('enterprise churn cohorts'));
@@ -85,4 +105,33 @@ test('sandbox and studio outputs incorporate prompt and mode', () => {
   });
   assert.ok(studio.includes('RGD-Coder Pro'));
   assert.ok(studio.includes('rate limiter middleware'));
+
+  const geminiReq = buildStudioGeminiRequest({
+    tool: 'Landing Page Copy',
+    model: 'RGD-Ultra v4',
+    tone: 'Bold',
+    length: 'Comprehensive',
+    temperature: 1.5,
+    prompt: 'AI observability control plane',
+    brandVoice: 'Sharp, direct B2B messaging.',
+    userRole: 'Founder / CEO',
+  });
+  assert.equal(geminiReq.temperature, 1.0);
+  assert.ok(geminiReq.systemInstruction.includes('landing page copy'));
+  assert.ok(geminiReq.systemInstruction.includes('Founder / CEO'));
+  assert.ok(geminiReq.systemInstruction.includes('Sharp, direct B2B messaging.'));
+  assert.ok(geminiReq.userPrompt.includes('Workflow Tool: Landing Page Copy'));
+  assert.ok(geminiReq.userPrompt.includes('Voice Tone: Bold'));
+  assert.ok(geminiReq.userPrompt.includes('Target Length: Comprehensive'));
+  assert.ok(geminiReq.userPrompt.includes('AI observability control plane'));
+
+  const record = buildGenerationRecord({
+    tool: 'Blog Post',
+    model: 'RGD-Ultra v4',
+    tone: 'Professional',
+    prompt: 'edge scaling notes',
+    output: '### Edge Scaling\nFast routing.',
+    tokensUsed: 321,
+  });
+  assert.equal(record.tokensUsed, 321);
 });

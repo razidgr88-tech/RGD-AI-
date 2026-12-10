@@ -17,9 +17,67 @@ import type {
 } from '../types/rgd';
 
 export const STORAGE_KEY = 'rgd_ai_db_v2';
+export const PROFILE_STORAGE_KEY = 'rgd_user_profile_v1';
 export const GENERATION_CREDIT_COST = 50;
 export const BASE_ACTIVE_USERS = 14812;
 export const BASE_MRR = 142850;
+
+export const PERSONA_ROLES = [
+  'Founder / CEO',
+  'Software Engineer',
+  'Product Manager',
+  'Content Creator / Marketer',
+  'Recruiter / Hiring Manager',
+  'Student / Researcher',
+  'Other',
+] as const;
+
+export interface SavedOnboardingProfile {
+  name: string;
+  role: string;
+}
+
+export function loadSavedOnboardingProfile(): SavedOnboardingProfile | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(PROFILE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedOnboardingProfile>;
+    if (
+      parsed &&
+      typeof parsed.name === 'string' &&
+      parsed.name.trim().length > 0 &&
+      typeof parsed.role === 'string' &&
+      parsed.role.trim().length > 0
+    ) {
+      return { name: parsed.name.trim(), role: parsed.role.trim() };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveOnboardingProfile(profile: SavedOnboardingProfile): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({ name: profile.name.trim(), role: profile.role.trim() })
+    );
+  } catch {
+    // Ignore storage quota restrictions
+  }
+}
+
+export function clearOnboardingProfile(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(PROFILE_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+}
 
 export const PLAN_CATALOG: Record<PlanTier, PlanDefinition> = {
   Starter: {
@@ -145,16 +203,16 @@ export const INITIAL_DB_STATE: RgdDatabaseState = {
     },
   ],
   userProfile: {
-    name: 'Alex Rivera',
-    email: 'alex.rivera@meridianlabs.io',
-    company: 'Meridian Labs',
-    role: 'Principal Product Architect',
+    name: '',
+    email: '',
+    company: '',
+    role: '',
     plan: 'Starter',
     billingCycle: 'monthly',
-    creditsRemaining: 7450,
-    creditsTotal: 10000,
+    creditsRemaining: 5000,
+    creditsTotal: 5000,
     brandVoice: 'Crisp, technical, executive-grade prose without fluff.',
-    webhookUrl: 'https://api.meridianlabs.io/webhooks/rgd-events',
+    webhookUrl: '',
   },
   generations: [
     {
@@ -506,7 +564,7 @@ export function buildSandboxOutput(mode: SandboxMode, rawPrompt: string): string
         `Worth a 12-minute walkthrough on Thursday to benchmark against your current CI setup?`,
         ``,
         `Best,`,
-        `Alex Rivera · RGD AI`,
+        `Workspace Team · RGD AI`,
       ].join('\n');
 
     case 'SQL Query':
@@ -622,6 +680,7 @@ export function buildGenerationRecord(params: {
   tone: StudioTone;
   prompt: string;
   output: string;
+  tokensUsed?: number;
 }): GenerationItem {
   const cleanPrompt = params.prompt.trim();
   const titleWords = cleanPrompt.split(/\s+/).slice(0, 6).join(' ');
@@ -638,7 +697,10 @@ export function buildGenerationRecord(params: {
     prompt: cleanPrompt,
     output: params.output,
     wordCount: countWords(params.output),
-    tokensUsed: estimateTokens(params.output),
+    tokensUsed:
+      typeof params.tokensUsed === 'number' && params.tokensUsed > 0
+        ? params.tokensUsed
+        : estimateTokens(params.output),
     creditsCost: GENERATION_CREDIT_COST,
     createdAt,
   };

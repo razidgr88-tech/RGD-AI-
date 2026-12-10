@@ -39,9 +39,9 @@ import type {
   WorkspaceUserProfile,
 } from '../types/rgd';
 import {
+  PERSONA_ROLES,
   PLAN_CATALOG,
   buildGenerationRecord,
-  buildStudioOutput,
   canRunGeneration,
   countWords,
   estimateTokens,
@@ -127,9 +127,10 @@ export function UserDashboardView({
     'Launch announcement and conversion hero copy for an automated enterprise data warehouse optimizer.'
   );
   const [studioOutput, setStudioOutput] = useState<string>('');
+  const [studioTokensUsed, setStudioTokensUsed] = useState<number | null>(null);
   const [studioStreaming, setStudioStreaming] = useState(false);
   const [savedCurrentOutput, setSavedCurrentOutput] = useState(false);
-  const streamRef = useRef<number | null>(null);
+  const isMountedRef = useRef(true);
 
   // History search & view modal
   const [historyQuery, setHistoryQuery] = useState('');
@@ -143,12 +144,14 @@ export function UserDashboardView({
 
   // Workspace Settings form
   const [settingsName, setSettingsName] = useState(userProfile.name);
+  const [settingsRole, setSettingsRole] = useState(userProfile.role);
   const [settingsCompany, setSettingsCompany] = useState(userProfile.company);
   const [settingsBrandVoice, setSettingsBrandVoice] = useState(userProfile.brandVoice);
   const [settingsWebhook, setSettingsWebhook] = useState(userProfile.webhookUrl);
 
   useEffect(() => {
     setSettingsName(userProfile.name);
+    setSettingsRole(userProfile.role);
     setSettingsCompany(userProfile.company);
     setSettingsBrandVoice(userProfile.brandVoice);
     setSettingsWebhook(userProfile.webhookUrl);
@@ -164,10 +167,9 @@ export function UserDashboardView({
   }, [enabledModels, selectedModel]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
-      if (streamRef.current !== null) {
-        window.clearInterval(streamRef.current);
-      }
+      isMountedRef.current = false;
     };
   }, []);
 
@@ -193,7 +195,7 @@ export function UserDashboardView({
     onSelectTab('studio');
   };
 
-  const handleGenerateStudio = () => {
+  const handleGenerateStudio = async () => {
     if (enabledModels.length === 0 || !selectedModel) {
       onNotify('error', 'No active models available', 'An administrator has temporarily paused inference models.');
       return;
@@ -211,46 +213,68 @@ export function UserDashboardView({
       return;
     }
 
-    if (streamRef.current !== null) {
-      window.clearInterval(streamRef.current);
-    }
-
-    const generatedText = buildStudioOutput({
-      tool: selectedTool,
-      model: selectedModel,
-      tone: selectedTone,
-      length: selectedLength,
-      temperature,
-      prompt: studioPrompt,
-    });
-
     setStudioOutput('');
+    setStudioTokensUsed(null);
     setStudioStreaming(true);
     setSavedCurrentOutput(false);
 
-    let cursor = 0;
-    const step = Math.max(8, Math.ceil(generatedText.length / 36));
-
-    streamRef.current = window.setInterval(() => {
-      cursor = Math.min(generatedText.length, cursor + step);
-      setStudioOutput(generatedText.slice(0, cursor));
-      if (cursor >= generatedText.length) {
-        if (streamRef.current !== null) {
-          window.clearInterval(streamRef.current);
-          streamRef.current = null;
-        }
-        setStudioStreaming(false);
-        const record = buildGenerationRecord({
-          tool: selectedTool,
+    try {
+      const response = await fetch('/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
           model: selectedModel,
+          tool: selectedTool,
           tone: selectedTone,
+          length: selectedLength,
+          temperature,
           prompt: studioPrompt,
-          output: generatedText,
-        });
-        onRunStudioGeneration(record);
-        setSavedCurrentOutput(true);
+          brandVoice: userProfile.brandVoice,
+          userRole: userProfile.role,
+        }),
+      });
+
+      const payload = (await response.json().catch(() => ({}))) as {
+        text?: string;
+        tokensUsed?: number;
+        error?: string;
+      };
+
+      if (!response.ok || !payload.text) {
+        throw new Error(payload.error || `AI request failed (${response.status}).`);
       }
-    }, 20);
+
+      if (!isMountedRef.current) return;
+
+      const generatedText = payload.text;
+      const reportedTokens =
+        typeof payload.tokensUsed === 'number' && payload.tokensUsed > 0
+          ? payload.tokensUsed
+          : undefined;
+
+      setStudioOutput(generatedText);
+      setStudioTokensUsed(reportedTokens ?? null);
+
+      const record = buildGenerationRecord({
+        tool: selectedTool,
+        model: selectedModel,
+        tone: selectedTone,
+        prompt: studioPrompt,
+        output: generatedText,
+        tokensUsed: reportedTokens,
+      });
+      onRunStudioGeneration(record);
+      setSavedCurrentOutput(true);
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const message =
+        err instanceof Error ? err.message : 'Unable to reach AI generation service.';
+      onNotify('error', 'Generation failed', message);
+    } finally {
+      if (isMountedRef.current) {
+        setStudioStreaming(false);
+      }
+    }
   };
 
   const handleManualSaveSnapshot = () => {
@@ -265,6 +289,7 @@ export function UserDashboardView({
       tone: selectedTone,
       prompt: studioPrompt,
       output: studioOutput,
+      tokensUsed: studioTokensUsed ?? undefined,
     });
     onRunStudioGeneration(record);
     setSavedCurrentOutput(true);
@@ -310,8 +335,13 @@ export function UserDashboardView({
       onNotify('error', 'Display name required', 'Enter your workspace name.');
       return;
     }
+    if (!settingsRole.trim()) {
+      onNotify('error', 'Role required', 'Select your role or persona.');
+      return;
+    }
     onUpdateUserProfile({
       name: settingsName.trim(),
+      role: settingsRole.trim(),
       company: settingsCompany.trim(),
       brandVoice: settingsBrandVoice.trim(),
       webhookUrl: settingsWebhook.trim(),
@@ -380,6 +410,11 @@ export function UserDashboardView({
           <LogOut className="w-4 h-4 shrink-0 text-slate-400" />
           {!sidebarCollapsed && <span>Log Out / Back to Home</span>}
         </button>
+        {!sidebarCollapsed && (
+          <div className="rounded-lg border border-indigo-950/[0.06] bg-[#F4F7FF]/70 px-2.5 py-1.5 text-center text-[11px] font-medium text-slate-500">
+            Designed &amp; Engineered by Razi
+          </div>
+        )}
       </div>
     </div>
   );
@@ -462,7 +497,7 @@ export function UserDashboardView({
                     <h2 className="font-display text-2xl font-bold text-[#0B1021] tracking-tight">
                       Welcome back,{' '}
                       <span className="font-editorial italic font-semibold text-[#2557F4]">
-                        {userProfile.name}
+                        {userProfile.name || 'Builder'}
                       </span>
                     </h2>
                     <span className="rounded-lg border border-blue-200 bg-[#EEF3FF] px-2.5 py-0.5 text-xs font-semibold text-[#2557F4]">
@@ -470,7 +505,8 @@ export function UserDashboardView({
                     </span>
                   </div>
                   <p className="mt-1.5 text-sm text-slate-600">
-                    {userProfile.company} · {userProfile.role}
+                    {[userProfile.role, userProfile.company].filter(Boolean).join(' · ') ||
+                      'Personalize your role inside Workspace Settings'}
                   </p>
                 </div>
 
@@ -771,7 +807,8 @@ export function UserDashboardView({
                   <div>
                     <h2 className="font-display text-base font-bold text-[#0B1021]">Output Canvas</h2>
                     <p className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
-                      {countWords(studioOutput)} words · {studioOutput ? estimateTokens(studioOutput) : 0} tokens
+                      {countWords(studioOutput)} words ·{' '}
+                      {studioTokensUsed ?? (studioOutput ? estimateTokens(studioOutput) : 0)} tokens
                     </p>
                   </div>
 
@@ -1127,17 +1164,39 @@ export function UserDashboardView({
                     />
                   </div>
                   <div>
-                    <label htmlFor="ws-company" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Organization
+                    <label htmlFor="ws-role" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Role / Persona
                     </label>
-                    <input
-                      id="ws-company"
-                      type="text"
-                      value={settingsCompany}
-                      onChange={(e) => setSettingsCompany(e.target.value)}
-                      className="w-full rounded-xl border border-slate-200 bg-[#F8FAFF] px-3.5 py-2 text-sm text-[#0B1021] focus:border-[#2557F4] focus:outline-none"
-                    />
+                    <select
+                      id="ws-role"
+                      value={settingsRole}
+                      onChange={(e) => setSettingsRole(e.target.value)}
+                      className="w-full rounded-xl border border-slate-200 bg-[#F8FAFF] px-3.5 py-2 text-sm text-[#0B1021] focus:border-[#2557F4] focus:outline-none cursor-pointer"
+                    >
+                      <option value="" disabled>
+                        Select your role...
+                      </option>
+                      {PERSONA_ROLES.map((persona) => (
+                        <option key={persona} value={persona}>
+                          {persona}
+                        </option>
+                      ))}
+                    </select>
                   </div>
+                </div>
+
+                <div>
+                  <label htmlFor="ws-company" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Organization (Optional)
+                  </label>
+                  <input
+                    id="ws-company"
+                    type="text"
+                    value={settingsCompany}
+                    onChange={(e) => setSettingsCompany(e.target.value)}
+                    placeholder="Your company or team"
+                    className="w-full rounded-xl border border-slate-200 bg-[#F8FAFF] px-3.5 py-2 text-sm text-[#0B1021] placeholder:text-slate-400 focus:border-[#2557F4] focus:outline-none"
+                  />
                 </div>
 
                 <div>

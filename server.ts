@@ -5,6 +5,9 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
+import { GoogleGenAI } from '@google/genai';
+import { buildStudioGeminiRequest } from './src/utils/geminiPrompt.ts';
+import type { StudioLength, StudioTone, StudioTool } from './src/types/rgd.ts';
 
 dotenv.config();
 
@@ -342,6 +345,113 @@ async function createServer() {
       return;
     }
     res.json({ authorized: true, email: session.sub, role: session.role });
+  });
+
+  app.post('/api/generate', async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+    if (!prompt) {
+      res.status(400).json({ error: 'Prompt brief cannot be empty.' });
+      return;
+    }
+
+    const apiKey = getEnvSecret(['GEMINI_API_KEY']);
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'AI service key (GEMINI_API_KEY) is not configured on the server.',
+      });
+      return;
+    }
+
+    const tool = (typeof body?.tool === 'string' ? body.tool : 'Landing Page Copy') as StudioTool;
+    const model = typeof body?.model === 'string' ? body.model : 'RGD-Ultra v4';
+    const tone = (typeof body?.tone === 'string' ? body.tone : 'Professional') as StudioTone;
+    const length = (typeof body?.length === 'string' ? body.length : 'Standard') as StudioLength;
+    const temperature = typeof body?.temperature === 'number' ? body.temperature : 0.6;
+    const brandVoice = typeof body?.brandVoice === 'string' ? body.brandVoice : undefined;
+    const userRole = typeof body?.userRole === 'string' ? body.userRole : undefined;
+
+    const built = buildStudioGeminiRequest({
+      tool,
+      model,
+      tone,
+      length,
+      temperature,
+      prompt,
+      brandVoice,
+      userRole,
+    });
+
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+
+    const geminiModel = 'gemini-3.5-flash-lite';
+    let lastStatus = 502;
+    let lastError = 'Unable to reach Gemini generation service.';
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          model: geminiModel,
+          contents: built.userPrompt,
+          config: {
+            systemInstruction: built.systemInstruction,
+            temperature: built.temperature,
+          },
+        });
+
+        const text = (response.text ?? '').trim();
+        if (!text) {
+          res.status(502).json({
+            error: 'Gemini returned an empty response. Please refine your prompt and retry.',
+          });
+          return;
+        }
+
+        const tokensUsed =
+          typeof response.usageMetadata?.totalTokenCount === 'number'
+            ? response.usageMetadata.totalTokenCount
+            : Math.max(1, Math.ceil(text.length / 4));
+
+        res.json({
+          text,
+          tokensUsed,
+          model: geminiModel,
+        });
+        return;
+      } catch (err) {
+        const errObj = err as { status?: number; message?: string };
+        lastStatus = typeof errObj?.status === 'number' ? errObj.status : 502;
+        const rawMsg =
+          typeof errObj?.message === 'string' && errObj.message.trim()
+            ? errObj.message.trim()
+            : 'Gemini API generation failed.';
+        lastError = rawMsg;
+        try {
+          const parsedErr = JSON.parse(rawMsg) as { error?: { message?: string } };
+          if (parsedErr?.error?.message) {
+            lastError = parsedErr.error.message;
+          }
+        } catch {
+          // Keep plain string message
+        }
+
+        if ((lastStatus === 429 || lastStatus >= 500) && attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          continue;
+        }
+        res.status(lastStatus >= 400 ? lastStatus : 502).json({ error: lastError });
+        return;
+      }
+    }
+
+    res.status(lastStatus).json({ error: lastError });
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {

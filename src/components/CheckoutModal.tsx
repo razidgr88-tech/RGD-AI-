@@ -16,7 +16,7 @@ interface CheckoutModalProps {
 export function CheckoutModal({
   planTier,
   billingCycle,
-  defaultCardName = 'Alex Rivera',
+  defaultCardName = '',
   planPrices,
   annualDiscountPct = 25,
   onClose,
@@ -30,7 +30,7 @@ export function CheckoutModal({
 
   useEffect(() => {
     if (planTier) {
-      setCardName(defaultCardName || 'Alex Rivera');
+      setCardName(defaultCardName || '');
     }
   }, [planTier, defaultCardName]);
 
@@ -109,7 +109,8 @@ export function CheckoutModal({
               required
               value={cardName}
               onChange={(e) => setCardName(e.target.value)}
-              className="w-full rounded-xl border border-slate-200 bg-[#F8FAFF] px-3.5 py-2 text-sm text-[#0B1021] focus:border-[#2557F4] focus:outline-none"
+              placeholder="Cardholder full name"
+              className="w-full rounded-xl border border-slate-200 bg-[#F8FAFF] px-3.5 py-2 text-sm text-[#0B1021] placeholder:text-slate-400 focus:border-[#2557F4] focus:outline-none"
             />
           </div>
 

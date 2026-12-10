@@ -1,3 +1,6 @@
+import { buildStudioGeminiRequest } from '../src/utils/geminiPrompt';
+import type { StudioLength, StudioTone, StudioTool } from '../src/types/rgd';
+
 export interface WorkerKvNamespace {
   get(key: string): Promise<string | null>;
   put(key: string, value: string): Promise<void>;
@@ -14,6 +17,7 @@ export interface WorkerEnv {
   ADMIN_PASSCODE?: string;
   ADMIN_PASS?: string;
   SESSION_SECRET?: string;
+  GEMINI_API_KEY?: string;
   USERS_KV?: WorkerKvNamespace;
   ASSETS?: WorkerAssetFetcher;
 }
@@ -525,6 +529,157 @@ async function handleAdminVerify(request: Request, env: WorkerEnv): Promise<Resp
   return jsonResponse({ authorized: true, email: session.sub, role: session.role });
 }
 
+interface GeminiRestResponse {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{ text?: string }>;
+    };
+  }>;
+  usageMetadata?: {
+    totalTokenCount?: number;
+  };
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+  };
+}
+
+async function handleGenerate(request: Request, env: WorkerEnv): Promise<Response> {
+  const body = await readJsonBody(request);
+  if (!body) {
+    return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+  }
+
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (!prompt) {
+    return jsonResponse({ error: 'Prompt brief cannot be empty.' }, 400);
+  }
+
+  const apiKey = getEnvSecret(env, ['GEMINI_API_KEY']);
+  if (!apiKey) {
+    return jsonResponse(
+      { error: 'AI service key (GEMINI_API_KEY) is not configured on the server.' },
+      503
+    );
+  }
+
+  const tool = (typeof body.tool === 'string' ? body.tool : 'Landing Page Copy') as StudioTool;
+  const model = typeof body.model === 'string' ? body.model : 'RGD-Ultra v4';
+  const tone = (typeof body.tone === 'string' ? body.tone : 'Professional') as StudioTone;
+  const length = (typeof body.length === 'string' ? body.length : 'Standard') as StudioLength;
+  const temperature = typeof body.temperature === 'number' ? body.temperature : 0.6;
+  const brandVoice = typeof body.brandVoice === 'string' ? body.brandVoice : undefined;
+  const userRole = typeof body.userRole === 'string' ? body.userRole : undefined;
+
+  const built = buildStudioGeminiRequest({
+    tool,
+    model,
+    tone,
+    length,
+    temperature,
+    prompt,
+    brandVoice,
+    userRole,
+  });
+
+  const payload = {
+    systemInstruction: {
+      parts: [{ text: built.systemInstruction }],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: built.userPrompt }],
+      },
+    ],
+    generationConfig: {
+      temperature: built.temperature,
+    },
+  };
+
+  const candidateModels = ['gemini-2.5-flash', 'gemini-3.5-flash-lite'];
+  let lastStatus = 502;
+  let lastErrorMessage = 'Unable to reach Gemini generation service.';
+
+  for (const geminiModel of candidateModels) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const upstream = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify(payload),
+        });
+
+        const rawText = await upstream.text();
+        let data: GeminiRestResponse = {};
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText) as GeminiRestResponse;
+          } catch {
+            data = {};
+          }
+        }
+
+        if (!upstream.ok) {
+          lastStatus = upstream.status;
+          lastErrorMessage =
+            data.error?.message || `Gemini API returned HTTP ${upstream.status}.`;
+          if (upstream.status === 404 && geminiModel !== candidateModels[candidateModels.length - 1]) {
+            break;
+          }
+          if (
+            (upstream.status === 429 || upstream.status >= 500) &&
+            attempt === 0
+          ) {
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            continue;
+          }
+          return jsonResponse({ error: lastErrorMessage }, upstream.status >= 400 ? upstream.status : 502);
+        }
+
+        const parts = data.candidates?.[0]?.content?.parts ?? [];
+        const text = parts
+          .map((p) => (typeof p.text === 'string' ? p.text : ''))
+          .join('')
+          .trim();
+
+        if (!text) {
+          return jsonResponse(
+            { error: 'Gemini returned an empty response. Please refine your prompt and retry.' },
+            502
+          );
+        }
+
+        const tokensUsed =
+          typeof data.usageMetadata?.totalTokenCount === 'number'
+            ? data.usageMetadata.totalTokenCount
+            : Math.max(1, Math.ceil(text.length / 4));
+
+        return jsonResponse({
+          text,
+          tokensUsed,
+          model: geminiModel,
+        });
+      } catch {
+        lastStatus = 502;
+        lastErrorMessage = 'Network error communicating with Gemini API.';
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          continue;
+        }
+      }
+    }
+  }
+
+  return jsonResponse({ error: lastErrorMessage }, lastStatus);
+}
+
 export function resetWorkerMemoryStoreForTest(): void {
   memoryUsers.clear();
 }
@@ -534,6 +689,9 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
 
+    if (pathname === '/api/generate' && request.method === 'POST') {
+      return handleGenerate(request, env);
+    }
     if (pathname === '/api/auth/signup' && request.method === 'POST') {
       return handleSignup(request, env);
     }

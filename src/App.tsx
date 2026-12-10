@@ -4,6 +4,7 @@ import { AuthLoginModal } from './components/AuthLoginModal';
 import type { AuthSuccessPayload } from './components/AuthLoginModal';
 import { CheckoutModal } from './components/CheckoutModal';
 import { LandingView } from './components/LandingView';
+import { OnboardingModal } from './components/OnboardingModal';
 import { ToastContainer } from './components/ToastContainer';
 import { UserDashboardView } from './components/UserDashboardView';
 import type {
@@ -27,18 +28,41 @@ import {
   INITIAL_DB_STATE,
   PLAN_CATALOG,
   STORAGE_KEY,
+  clearOnboardingProfile,
   createAuditLogEntry,
   deductCredits,
   generateSecretKeyString,
   getPlanCredits,
   getPlanPrice,
+  loadSavedOnboardingProfile,
+  saveOnboardingProfile,
 } from './utils/rgdEngine';
 
 function loadDatabaseState(): RgdDatabaseState {
+  const savedProfile = loadSavedOnboardingProfile();
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return INITIAL_DB_STATE;
+    if (!raw) {
+      return savedProfile
+        ? {
+            ...INITIAL_DB_STATE,
+            userProfile: {
+              ...INITIAL_DB_STATE.userProfile,
+              name: savedProfile.name,
+              role: savedProfile.role,
+            },
+          }
+        : INITIAL_DB_STATE;
+    }
     const parsed = JSON.parse(raw) as Partial<RgdDatabaseState>;
+    const mergedUserProfile = {
+      ...INITIAL_DB_STATE.userProfile,
+      ...(parsed.userProfile ?? {}),
+    };
+    if (savedProfile) {
+      mergedUserProfile.name = savedProfile.name;
+      mergedUserProfile.role = savedProfile.role;
+    }
     return {
       ...INITIAL_DB_STATE,
       ...parsed,
@@ -53,10 +77,7 @@ function loadDatabaseState(): RgdDatabaseState {
       auditLogs: Array.isArray(parsed.auditLogs)
         ? parsed.auditLogs
         : INITIAL_DB_STATE.auditLogs,
-      userProfile: {
-        ...INITIAL_DB_STATE.userProfile,
-        ...(parsed.userProfile ?? {}),
-      },
+      userProfile: mergedUserProfile,
       generations: Array.isArray(parsed.generations)
         ? parsed.generations
         : INITIAL_DB_STATE.generations,
@@ -80,6 +101,9 @@ export default function App() {
   const [activeView, setActiveView] = useState<AppView>('landing');
   const [userTab, setUserTab] = useState<UserTab>('overview');
   const [adminTab, setAdminTab] = useState<AdminTab>('overview');
+  const [onboardingSaved, setOnboardingSaved] = useState<boolean>(() =>
+    Boolean(loadSavedOnboardingProfile())
+  );
 
   // Auth session lives strictly in memory (never localStorage) and is verified by the Express backend.
   const [authSession, setAuthSession] = useState<AuthSuccessPayload | null>(null);
@@ -210,15 +234,19 @@ export default function App() {
           : prev.managedUsers;
 
       const switchingEmail = prev.userProfile.email.toLowerCase() !== session.email.toLowerCase();
+      const savedOnboarding = loadSavedOnboardingProfile();
 
       return {
         ...prev,
         managedUsers: nextManagedUsers,
         userProfile: {
           ...prev.userProfile,
-          name: session.name,
+          name: savedOnboarding?.name || session.name,
+          role: savedOnboarding?.role || (switchingEmail ? '' : prev.userProfile.role),
           email: session.email,
-          company: session.company || (switchingEmail ? `${session.name.split(/\s+/)[0]}'s Workspace` : prev.userProfile.company),
+          company:
+            session.company ||
+            (switchingEmail ? '' : prev.userProfile.company),
           ...(session.isNewUser
             ? {
                 plan: 'Starter' as PlanTier,
@@ -403,9 +431,39 @@ export default function App() {
     notify('success', '+1,000 Credits Added', 'Demo neural credits credited to your workspace.');
   };
 
-  const handleUpdateUserProfile = (patch: Partial<WorkspaceUserProfile>) => {
+  const handleCompleteOnboarding = (profile: { name: string; role: string }) => {
+    saveOnboardingProfile(profile);
+    setOnboardingSaved(true);
     setDbState((prev) => ({
       ...prev,
+      managedUsers: prev.managedUsers.map((u) =>
+        prev.userProfile.email && u.email.toLowerCase() === prev.userProfile.email.toLowerCase()
+          ? { ...u, name: profile.name }
+          : u
+      ),
+      userProfile: {
+        ...prev.userProfile,
+        name: profile.name,
+        role: profile.role,
+      },
+    }));
+    notify('success', `Welcome, ${profile.name}`, `Workspace configured for ${profile.role}.`);
+  };
+
+  const handleUpdateUserProfile = (patch: Partial<WorkspaceUserProfile>) => {
+    const nextName = (patch.name ?? dbState.userProfile.name).trim();
+    const nextRole = (patch.role ?? dbState.userProfile.role).trim();
+    if (nextName && nextRole) {
+      saveOnboardingProfile({ name: nextName, role: nextRole });
+      setOnboardingSaved(true);
+    }
+    setDbState((prev) => ({
+      ...prev,
+      managedUsers: prev.managedUsers.map((u) =>
+        prev.userProfile.email && u.email.toLowerCase() === prev.userProfile.email.toLowerCase() && nextName
+          ? { ...u, name: nextName }
+          : u
+      ),
       userProfile: {
         ...prev.userProfile,
         ...patch,
@@ -664,6 +722,8 @@ export default function App() {
 
   const handleResetAllDemoData = () => {
     if (authSession?.role !== 'admin') return;
+    clearOnboardingProfile();
+    setOnboardingSaved(false);
     setDbState(INITIAL_DB_STATE);
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(INITIAL_DB_STATE));
@@ -750,6 +810,18 @@ export default function App() {
           }
         }}
         onAuthenticated={handleAuthenticated}
+      />
+
+      <OnboardingModal
+        isOpen={
+          resolvedView === 'user' &&
+          (!onboardingSaved ||
+            !dbState.userProfile.name.trim() ||
+            !dbState.userProfile.role.trim())
+        }
+        initialName={dbState.userProfile.name}
+        initialRole={dbState.userProfile.role}
+        onComplete={handleCompleteOnboarding}
       />
 
       <CheckoutModal

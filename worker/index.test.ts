@@ -172,3 +172,154 @@ test('Cloudflare Worker forwards non-API requests to ASSETS binding', async () =
   assert.equal(res.status, 200);
   assert.equal(fetchedUrl, 'https://rgd-ai.workers.dev/admin');
 });
+
+test('Cloudflare Worker /api/generate validates prompt and missing GEMINI_API_KEY', async () => {
+  resetWorkerMemoryStoreForTest();
+  const noKeyRes = await worker.fetch(
+    new Request('https://rgd-ai.workers.dev/api/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: 'Landing Page Copy',
+        tone: 'Bold',
+        length: 'Standard',
+        temperature: 0.7,
+        prompt: 'Launch hero section',
+      }),
+    }),
+    makeEnv()
+  );
+  assert.equal(noKeyRes.status, 503);
+  const noKeyData = (await noKeyRes.json()) as { error: string };
+  assert.ok(noKeyData.error.includes('GEMINI_API_KEY'));
+
+  const emptyPromptRes = await worker.fetch(
+    new Request('https://rgd-ai.workers.dev/api/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: '   ' }),
+    }),
+    makeEnv({ GEMINI_API_KEY: 'test-gemini-key' })
+  );
+  assert.equal(emptyPromptRes.status, 400);
+});
+
+test('Cloudflare Worker /api/generate calls Gemini 2.5 Flash endpoint and propagates upstream errors', async () => {
+  resetWorkerMemoryStoreForTest();
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = '';
+  let capturedKeyHeader = '';
+  let capturedBody: Record<string, unknown> = {};
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    capturedUrl = typeof input === 'string' ? input : input.toString();
+    const headers = new Headers(init?.headers);
+    capturedKeyHeader = headers.get('x-goog-api-key') ?? '';
+    capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: '### Launch Headline\n\nShip 10x faster with deterministic control.' }],
+            },
+          },
+        ],
+        usageMetadata: { totalTokenCount: 215 },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof globalThis.fetch;
+
+  try {
+    const res = await worker.fetch(
+      new Request('https://rgd-ai.workers.dev/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tool: 'Landing Page Copy',
+          model: 'RGD-Ultra v4',
+          tone: 'Bold',
+          length: 'Comprehensive',
+          temperature: 0.8,
+          prompt: 'Deploy zero-latency inference',
+          userRole: 'Founder / CEO',
+        }),
+      }),
+      makeEnv({ GEMINI_API_KEY: 'gm-secret-123' })
+    );
+
+    assert.equal(res.status, 200);
+    assert.equal(
+      capturedUrl,
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+    );
+    assert.equal(capturedKeyHeader, 'gm-secret-123');
+    assert.equal(
+      (capturedBody.generationConfig as { temperature: number }).temperature,
+      0.8
+    );
+
+    const data = (await res.json()) as { text: string; tokensUsed: number; model: string };
+    assert.ok(data.text.includes('Launch Headline'));
+    assert.equal(data.tokensUsed, 215);
+    assert.equal(data.model, 'gemini-2.5-flash');
+
+    // Verify 404 model unavailability falls back seamlessly to gemini-3.5-flash-lite
+    const fallbackCalls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      fallbackCalls.push(url);
+      if (url.includes('gemini-2.5-flash')) {
+        return new Response(JSON.stringify({ error: { message: 'Model not found' } }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: '### Fallback OK' }] } }],
+          usageMetadata: { totalTokenCount: 99 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof globalThis.fetch;
+
+    const fallbackRes = await worker.fetch(
+      new Request('https://rgd-ai.workers.dev/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'Test fallback' }),
+      }),
+      makeEnv({ GEMINI_API_KEY: 'new-key' })
+    );
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(fallbackCalls.length, 2);
+    assert.ok(fallbackCalls[0].includes('gemini-2.5-flash'));
+    assert.ok(fallbackCalls[1].includes('gemini-3.5-flash-lite'));
+    const fallbackData = (await fallbackRes.json()) as { text: string; model: string };
+    assert.equal(fallbackData.text, '### Fallback OK');
+    assert.equal(fallbackData.model, 'gemini-3.5-flash-lite');
+
+    // Verify upstream 400 error returns non-200 instead of fake output
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: { message: 'API key not valid' } }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof globalThis.fetch;
+
+    const errRes = await worker.fetch(
+      new Request('https://rgd-ai.workers.dev/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'Test failure' }),
+      }),
+      makeEnv({ GEMINI_API_KEY: 'bad-key' })
+    );
+    assert.equal(errRes.status, 400);
+    const errData = (await errRes.json()) as { error: string };
+    assert.equal(errData.error, 'API key not valid');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

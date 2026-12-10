@@ -856,9 +856,12 @@ export function LandingView({
       {/* Quiet Footer */}
       <footer className="border-t border-indigo-950/[0.08] bg-white/85 backdrop-blur-md relative z-10">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 py-10 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-3 sm:gap-4">
             <RgdLogo variant="light" />
             <span>© 2026 RGD AI Inc. All rights reserved.</span>
+            <span className="inline-flex items-center rounded-md border border-indigo-950/[0.08] bg-[#F4F7FF] px-2.5 py-1 text-[11px] font-medium text-slate-600">
+              Designed &amp; Engineered by Razi
+            </span>
           </div>
           <div className="flex flex-wrap items-center gap-5 font-medium">
             <button

@@ -292,7 +292,7 @@ export function AuthLoginModal({
                     setName(e.target.value);
                     if (error) setError('');
                   }}
-                  placeholder="Alex Rivera"
+                  placeholder="Enter your full name"
                   className="w-full rounded-xl border border-slate-200 bg-[#F8FAFF] px-3.5 py-2.5 text-sm text-[#0B1021] placeholder:text-slate-400 focus:border-[#2557F4] focus:outline-none"
                 />
               </div>
