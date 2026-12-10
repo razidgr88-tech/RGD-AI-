@@ -301,9 +301,51 @@ test('Cloudflare Worker /api/generate calls Gemini 2.5 Flash endpoint and propag
     assert.equal(fallbackData.text, '### Fallback OK');
     assert.equal(fallbackData.model, 'gemini-3.5-flash-lite');
 
-    // Verify upstream 400 error returns non-200 instead of fake output
+    // Verify AQ.* key format works via @google/genai x-goog-api-key and Vertex Express fallback on 400/401/403
+    const aqCalls: { url: string; key: string }[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      aqCalls.push({ url, key: headers.get('x-goog-api-key') ?? '' });
+      if (url.includes('generativelanguage.googleapis.com')) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 401,
+              message: 'API keys are not supported by this API.',
+              status: 'UNAUTHENTICATED',
+            },
+          }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: '### AQ Vertex Express OK' }] } }],
+          usageMetadata: { totalTokenCount: 88 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof globalThis.fetch;
+
+    const aqRes = await worker.fetch(
+      new Request('https://rgd-ai.workers.dev/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'Test AQ key' }),
+      }),
+      makeEnv({ GEMINI_API_KEY: 'AQ.fake-express-test-key' })
+    );
+    assert.equal(aqRes.status, 200);
+    assert.equal(aqCalls.length, 2);
+    assert.equal(aqCalls[0].key, 'AQ.fake-express-test-key');
+    assert.ok(aqCalls[1].url.includes('aiplatform.googleapis.com'));
+    const aqData = (await aqRes.json()) as { text: string };
+    assert.equal(aqData.text, '### AQ Vertex Express OK');
+
+    // Verify upstream 400 error returns non-200 with exact Google error message & details
     globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ error: { message: 'API key not valid' } }), {
+      new Response(JSON.stringify({ error: { code: 400, message: 'API key not valid' } }), {
         status: 400,
         headers: { 'Content-Type': 'application/json' },
       })) as typeof globalThis.fetch;
@@ -317,8 +359,9 @@ test('Cloudflare Worker /api/generate calls Gemini 2.5 Flash endpoint and propag
       makeEnv({ GEMINI_API_KEY: 'bad-key' })
     );
     assert.equal(errRes.status, 400);
-    const errData = (await errRes.json()) as { error: string };
+    const errData = (await errRes.json()) as { error: string; details?: { code?: number } };
     assert.equal(errData.error, 'API key not valid');
+    assert.equal(errData.details?.code, 400);
   } finally {
     globalThis.fetch = originalFetch;
   }

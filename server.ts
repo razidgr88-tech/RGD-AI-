@@ -6,7 +6,10 @@ import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
-import { buildStudioGeminiRequest } from './src/utils/geminiPrompt.ts';
+import {
+  buildStudioGeminiRequest,
+  extractGoogleApiError,
+} from './src/utils/geminiPrompt.ts';
 import type { StudioLength, StudioTone, StudioTool } from './src/types/rgd.ts';
 
 dotenv.config();
@@ -382,76 +385,118 @@ async function createServer() {
       userRole,
     });
 
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-
-    const geminiModel = 'gemini-3.5-flash-lite';
-    let lastStatus = 502;
-    let lastError = 'Unable to reach Gemini generation service.';
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const response = await ai.models.generateContent({
-          model: geminiModel,
-          contents: built.userPrompt,
-          config: {
-            systemInstruction: built.systemInstruction,
-            temperature: built.temperature,
+    const runExpressAttempt = async (vertexai: boolean, models: string[]) => {
+      const ai = new GoogleGenAI({
+        apiKey,
+        ...(vertexai ? { vertexai: true } : {}),
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
           },
-        });
+        },
+      });
 
-        const text = (response.text ?? '').trim();
-        if (!text) {
-          res.status(502).json({
-            error: 'Gemini returned an empty response. Please refine your prompt and retry.',
-          });
-          return;
-        }
+      let lastFailure: { status: number; message: string; details?: unknown } = {
+        status: 502,
+        message: 'Unable to reach Gemini generation service.',
+      };
 
-        const tokensUsed =
-          typeof response.usageMetadata?.totalTokenCount === 'number'
-            ? response.usageMetadata.totalTokenCount
-            : Math.max(1, Math.ceil(text.length / 4));
+      for (const geminiModel of models) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const response = await ai.models.generateContent({
+              model: geminiModel,
+              contents: built.userPrompt,
+              config: {
+                systemInstruction: built.systemInstruction,
+                temperature: built.temperature,
+              },
+            });
 
-        res.json({
-          text,
-          tokensUsed,
-          model: geminiModel,
-        });
-        return;
-      } catch (err) {
-        const errObj = err as { status?: number; message?: string };
-        lastStatus = typeof errObj?.status === 'number' ? errObj.status : 502;
-        const rawMsg =
-          typeof errObj?.message === 'string' && errObj.message.trim()
-            ? errObj.message.trim()
-            : 'Gemini API generation failed.';
-        lastError = rawMsg;
-        try {
-          const parsedErr = JSON.parse(rawMsg) as { error?: { message?: string } };
-          if (parsedErr?.error?.message) {
-            lastError = parsedErr.error.message;
+            const text = (response.text ?? '').trim();
+            if (!text) {
+              return {
+                ok: false as const,
+                status: 502,
+                message: 'Gemini returned an empty response. Please refine your prompt and retry.',
+              };
+            }
+
+            const tokensUsed =
+              typeof response.usageMetadata?.totalTokenCount === 'number'
+                ? response.usageMetadata.totalTokenCount
+                : Math.max(1, Math.ceil(text.length / 4));
+
+            return {
+              ok: true as const,
+              text,
+              tokensUsed,
+              model: geminiModel,
+            };
+          } catch (err) {
+            const extracted = extractGoogleApiError(err);
+            lastFailure = {
+              status: extracted.status,
+              message: extracted.message,
+              details: extracted.details,
+            };
+
+            if (extracted.status === 404 && geminiModel !== models[models.length - 1]) {
+              break;
+            }
+            if ((extracted.status === 429 || extracted.status >= 500) && attempt === 0) {
+              await new Promise((resolve) => setTimeout(resolve, 400));
+              continue;
+            }
+            return {
+              ok: false as const,
+              status: extracted.status,
+              message: extracted.message,
+              details: extracted.details,
+            };
           }
-        } catch {
-          // Keep plain string message
         }
+      }
 
-        if ((lastStatus === 429 || lastStatus >= 500) && attempt === 0) {
-          await new Promise((resolve) => setTimeout(resolve, 400));
-          continue;
-        }
-        res.status(lastStatus >= 400 ? lastStatus : 502).json({ error: lastError });
+      return {
+        ok: false as const,
+        status: lastFailure.status,
+        message: lastFailure.message,
+        details: lastFailure.details,
+      };
+    };
+
+    const candidateModels = ['gemini-3.5-flash-lite', 'gemini-2.5-flash'];
+    const primaryResult = await runExpressAttempt(false, candidateModels);
+    if (primaryResult.ok) {
+      res.json({
+        text: primaryResult.text,
+        tokensUsed: primaryResult.tokensUsed,
+        model: primaryResult.model,
+      });
+      return;
+    }
+
+    if (
+      apiKey.startsWith('AQ.') &&
+      (primaryResult.status === 400 || primaryResult.status === 401 || primaryResult.status === 403)
+    ) {
+      const vertexResult = await runExpressAttempt(true, ['gemini-2.5-flash', 'gemini-3.5-flash-lite']);
+      if (vertexResult.ok) {
+        res.json({
+          text: vertexResult.text,
+          tokensUsed: vertexResult.tokensUsed,
+          model: vertexResult.model,
+        });
         return;
       }
     }
 
-    res.status(lastStatus).json({ error: lastError });
+    res.status(primaryResult.status).json({
+      error: primaryResult.message,
+      status: primaryResult.status,
+      details: primaryResult.details,
+    });
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {

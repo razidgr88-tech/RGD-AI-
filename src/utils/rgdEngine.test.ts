@@ -17,7 +17,10 @@ import {
   getPlanCredits,
   getPlanPrice,
 } from './rgdEngine';
-import { buildStudioGeminiRequest } from './geminiPrompt';
+import {
+  buildStudioGeminiRequest,
+  extractGoogleApiError,
+} from './geminiPrompt';
 
 test('storage key uses rgd_ai_db_v2 and profile storage key is set', () => {
   assert.equal(STORAGE_KEY, 'rgd_ai_db_v2');
@@ -134,4 +137,21 @@ test('sandbox, studio, and Gemini prompt builder incorporate parameters cleanly'
     tokensUsed: 321,
   });
   assert.equal(record.tokensUsed, 321);
+
+  const parsedErr = extractGoogleApiError({
+    status: 403,
+    message: JSON.stringify({
+      error: {
+        code: 403,
+        message: 'Requests from referer <empty> are blocked.',
+        status: 'PERMISSION_DENIED',
+      },
+    }),
+  });
+  assert.equal(parsedErr.status, 403);
+  assert.equal(parsedErr.message, 'Requests from referer <empty> are blocked.');
+
+  const plainErr = extractGoogleApiError(new Error('Upstream socket closed'));
+  assert.equal(plainErr.status, 502);
+  assert.equal(plainErr.message, 'Upstream socket closed');
 });

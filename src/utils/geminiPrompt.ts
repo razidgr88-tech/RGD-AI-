@@ -76,3 +76,62 @@ export function buildStudioGeminiRequest(input: StudioGenerateInput): GeminiProm
     temperature: clampedTemp,
   };
 }
+
+export interface ExtractedGoogleApiError {
+  status: number;
+  message: string;
+  details?: unknown;
+}
+
+export function extractGoogleApiError(err: unknown): ExtractedGoogleApiError {
+  const errObj = err as { status?: unknown; message?: unknown } | null | undefined;
+  const rawStatus = typeof errObj?.status === 'number' ? errObj.status : undefined;
+  const rawMessage =
+    typeof errObj?.message === 'string' && errObj.message.trim()
+      ? errObj.message.trim()
+      : err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : 'Gemini API request failed.';
+
+  let parsedBody: Record<string, unknown> | null = null;
+  if (rawMessage.startsWith('{') || rawMessage.startsWith('[')) {
+    try {
+      const candidate = JSON.parse(rawMessage) as unknown;
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsedBody = candidate as Record<string, unknown>;
+      }
+    } catch {
+      parsedBody = null;
+    }
+  }
+
+  const nestedError =
+    parsedBody && typeof parsedBody.error === 'object' && parsedBody.error !== null
+      ? (parsedBody.error as Record<string, unknown>)
+      : null;
+
+  const googleMessage =
+    (typeof nestedError?.message === 'string' && nestedError.message.trim()) ||
+    (typeof parsedBody?.message === 'string' && parsedBody.message.trim()) ||
+    rawMessage;
+
+  const parsedCode =
+    typeof nestedError?.code === 'number'
+      ? nestedError.code
+      : typeof parsedBody?.code === 'number'
+        ? parsedBody.code
+        : undefined;
+
+  const resolvedStatus =
+    rawStatus && rawStatus >= 400 && rawStatus < 600
+      ? rawStatus
+      : parsedCode && parsedCode >= 400 && parsedCode < 600
+        ? parsedCode
+        : 502;
+
+  return {
+    status: resolvedStatus,
+    message: googleMessage,
+    details: nestedError ?? parsedBody ?? rawMessage,
+  };
+}

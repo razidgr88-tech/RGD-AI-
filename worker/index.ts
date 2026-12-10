@@ -1,4 +1,8 @@
-import { buildStudioGeminiRequest } from '../src/utils/geminiPrompt';
+import { GoogleGenAI } from '@google/genai';
+import {
+  buildStudioGeminiRequest,
+  extractGoogleApiError,
+} from '../src/utils/geminiPrompt';
 import type { StudioLength, StudioTone, StudioTool } from '../src/types/rgd';
 
 export interface WorkerKvNamespace {
@@ -529,19 +533,96 @@ async function handleAdminVerify(request: Request, env: WorkerEnv): Promise<Resp
   return jsonResponse({ authorized: true, email: session.sub, role: session.role });
 }
 
-interface GeminiRestResponse {
-  candidates?: Array<{
-    content?: {
-      parts?: Array<{ text?: string }>;
-    };
-  }>;
-  usageMetadata?: {
-    totalTokenCount?: number;
+async function runWorkerGeminiAttempt(params: {
+  apiKey: string;
+  vertexai: boolean;
+  models: string[];
+  systemInstruction: string;
+  userPrompt: string;
+  temperature: number;
+}): Promise<
+  | { ok: true; text: string; tokensUsed: number; model: string }
+  | { ok: false; status: number; message: string; details?: unknown }
+> {
+  const ai = new GoogleGenAI({
+    apiKey: params.apiKey,
+    ...(params.vertexai ? { vertexai: true } : {}),
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
+        globalThis.fetch(input, init)) as typeof fetch,
+    },
+  });
+
+  let lastFailure: { status: number; message: string; details?: unknown } = {
+    status: 502,
+    message: 'Unable to reach Gemini generation service.',
   };
-  error?: {
-    code?: number;
-    message?: string;
-    status?: string;
+
+  for (const geminiModel of params.models) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          model: geminiModel,
+          contents: params.userPrompt,
+          config: {
+            systemInstruction: params.systemInstruction,
+            temperature: params.temperature,
+          },
+        });
+
+        const text = (response.text ?? '').trim();
+        if (!text) {
+          return {
+            ok: false,
+            status: 502,
+            message: 'Gemini returned an empty response. Please refine your prompt and retry.',
+          };
+        }
+
+        const tokensUsed =
+          typeof response.usageMetadata?.totalTokenCount === 'number'
+            ? response.usageMetadata.totalTokenCount
+            : Math.max(1, Math.ceil(text.length / 4));
+
+        return {
+          ok: true,
+          text,
+          tokensUsed,
+          model: geminiModel,
+        };
+      } catch (err) {
+        const extracted = extractGoogleApiError(err);
+        lastFailure = {
+          status: extracted.status,
+          message: extracted.message,
+          details: extracted.details,
+        };
+
+        if (extracted.status === 404 && geminiModel !== params.models[params.models.length - 1]) {
+          break;
+        }
+        if ((extracted.status === 429 || extracted.status >= 500) && attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          continue;
+        }
+        return {
+          ok: false,
+          status: extracted.status,
+          message: extracted.message,
+          details: extracted.details,
+        };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    status: lastFailure.status,
+    message: lastFailure.message,
+    details: lastFailure.details,
   };
 }
 
@@ -583,101 +664,55 @@ async function handleGenerate(request: Request, env: WorkerEnv): Promise<Respons
     userRole,
   });
 
-  const payload = {
-    systemInstruction: {
-      parts: [{ text: built.systemInstruction }],
-    },
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text: built.userPrompt }],
-      },
-    ],
-    generationConfig: {
-      temperature: built.temperature,
-    },
-  };
-
   const candidateModels = ['gemini-2.5-flash', 'gemini-3.5-flash-lite'];
-  let lastStatus = 502;
-  let lastErrorMessage = 'Unable to reach Gemini generation service.';
+  const primaryResult = await runWorkerGeminiAttempt({
+    apiKey,
+    vertexai: false,
+    models: candidateModels,
+    systemInstruction: built.systemInstruction,
+    userPrompt: built.userPrompt,
+    temperature: built.temperature,
+  });
 
-  for (const geminiModel of candidateModels) {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`;
+  if (primaryResult.ok) {
+    return jsonResponse({
+      text: primaryResult.text,
+      tokensUsed: primaryResult.tokensUsed,
+      model: primaryResult.model,
+    });
+  }
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const upstream = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
-          },
-          body: JSON.stringify(payload),
-        });
+  // AQ.* keys may be either Google AI Studio auth keys or Vertex AI Express Mode keys.
+  if (
+    apiKey.startsWith('AQ.') &&
+    (primaryResult.status === 400 || primaryResult.status === 401 || primaryResult.status === 403)
+  ) {
+    const vertexResult = await runWorkerGeminiAttempt({
+      apiKey,
+      vertexai: true,
+      models: candidateModels,
+      systemInstruction: built.systemInstruction,
+      userPrompt: built.userPrompt,
+      temperature: built.temperature,
+    });
 
-        const rawText = await upstream.text();
-        let data: GeminiRestResponse = {};
-        if (rawText) {
-          try {
-            data = JSON.parse(rawText) as GeminiRestResponse;
-          } catch {
-            data = {};
-          }
-        }
-
-        if (!upstream.ok) {
-          lastStatus = upstream.status;
-          lastErrorMessage =
-            data.error?.message || `Gemini API returned HTTP ${upstream.status}.`;
-          if (upstream.status === 404 && geminiModel !== candidateModels[candidateModels.length - 1]) {
-            break;
-          }
-          if (
-            (upstream.status === 429 || upstream.status >= 500) &&
-            attempt === 0
-          ) {
-            await new Promise((resolve) => setTimeout(resolve, 400));
-            continue;
-          }
-          return jsonResponse({ error: lastErrorMessage }, upstream.status >= 400 ? upstream.status : 502);
-        }
-
-        const parts = data.candidates?.[0]?.content?.parts ?? [];
-        const text = parts
-          .map((p) => (typeof p.text === 'string' ? p.text : ''))
-          .join('')
-          .trim();
-
-        if (!text) {
-          return jsonResponse(
-            { error: 'Gemini returned an empty response. Please refine your prompt and retry.' },
-            502
-          );
-        }
-
-        const tokensUsed =
-          typeof data.usageMetadata?.totalTokenCount === 'number'
-            ? data.usageMetadata.totalTokenCount
-            : Math.max(1, Math.ceil(text.length / 4));
-
-        return jsonResponse({
-          text,
-          tokensUsed,
-          model: geminiModel,
-        });
-      } catch {
-        lastStatus = 502;
-        lastErrorMessage = 'Network error communicating with Gemini API.';
-        if (attempt === 0) {
-          await new Promise((resolve) => setTimeout(resolve, 400));
-          continue;
-        }
-      }
+    if (vertexResult.ok) {
+      return jsonResponse({
+        text: vertexResult.text,
+        tokensUsed: vertexResult.tokensUsed,
+        model: vertexResult.model,
+      });
     }
   }
 
-  return jsonResponse({ error: lastErrorMessage }, lastStatus);
+  return jsonResponse(
+    {
+      error: primaryResult.message,
+      status: primaryResult.status,
+      details: primaryResult.details,
+    },
+    primaryResult.status
+  );
 }
 
 export function resetWorkerMemoryStoreForTest(): void {
